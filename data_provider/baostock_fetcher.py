@@ -15,9 +15,11 @@ BaostockFetcher - 备用数据源 2 (Priority 3)
 """
 
 import logging
+import os
 import re
+import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Generator
 
 import pandas as pd
@@ -187,18 +189,58 @@ class BaostockFetcher(BaseFetcher):
         retry=retry_if_exception_type((ConnectionError, TimeoutError)),
         before_sleep=before_sleep_log(logger, logging.WARNING),
     )
+    def _query_one_chunk(
+        self,
+        bs_code: str,
+        chunk_start: str,
+        chunk_end: str,
+    ) -> pd.DataFrame:
+        """
+        单段 Baostock 查询（内部 retry 兜底 ConnectionError/TimeoutError）。
+
+        重要：调用方必须保证 chunk_end - chunk_start <= BAOSTOCK_CHUNK_DAYS，
+        否则 Baostock 服务端可能 socket recv hang（实测 60+ 天范围必挂，
+        tenacity 装饰器对 hang 不抛异常的情况无法触发 retry）。
+        """
+        with self._baostock_session() as bs:
+            rs = bs.query_history_k_data_plus(
+                code=bs_code,
+                fields="date,open,high,low,close,volume,amount,pctChg",
+                start_date=chunk_start,
+                end_date=chunk_end,
+                frequency="d",  # 日线
+                adjustflag="2"  # 前复权
+            )
+
+            if rs.error_code != '0':
+                raise DataFetchError(
+                    f"Baostock 查询失败: {rs.error_msg} (range={chunk_start}~{chunk_end})"
+                )
+
+            data_list = []
+            while rs.next():
+                data_list.append(rs.get_row_data())
+
+            if not data_list:
+                return pd.DataFrame(columns=rs.fields)
+
+            return pd.DataFrame(data_list, columns=rs.fields)
+
     def _fetch_raw_data(self, stock_code: str, start_date: str, end_date: str) -> pd.DataFrame:
         """
         从 Baostock 获取原始数据
-        
+
         使用 query_history_k_data_plus() 获取日线数据
-        
+
         流程：
         1. 检查是否为美股（不支持）
         2. 使用上下文管理器管理连接
         3. 转换股票代码格式
-        4. 调用 API 查询数据
-        5. 将结果转换为 DataFrame
+        4. 如果 range > BAOSTOCK_CHUNK_DAYS 天，按 N 天一段拆开逐段查询（避免单次
+           query 范围过大时 Baostock 服务端 socket recv hang）
+        5. 合并各段返回的 DataFrame，按 date 去重并排序
+        6. 部分 chunk 失败时返回已有数据并打 warning；全部失败抛 DataFetchError
+           让 DataFetcherManager 切到下一个数据源
         """
         # 美股不支持，抛出异常让 DataFetcherManager 切换到其他数据源
         if _is_us_code(stock_code):
@@ -213,44 +255,88 @@ class BaostockFetcher(BaseFetcher):
             raise DataFetchError(
                 f"BaostockFetcher 不支持北交所 {stock_code}，将自动切换其他数据源"
             )
-        
+
         # 转换代码格式
         bs_code = self._convert_stock_code(stock_code)
-        
+
         logger.debug(f"调用 Baostock query_history_k_data_plus({bs_code}, {start_date}, {end_date})")
-        
-        with self._baostock_session() as bs:
+
+        # 解析日期；如格式异常 fallback 到原行为（整段单次 query）
+        try:
+            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+        except ValueError:
+            return self._query_one_chunk(bs_code, start_date, end_date)
+
+        chunk_days = int(os.getenv("BAOSTOCK_CHUNK_DAYS", "30"))
+        total_days = (end_dt - start_dt).days
+
+        # 短 range 或反序：原行为不变
+        if total_days <= chunk_days:
+            return self._query_one_chunk(bs_code, start_date, end_date)
+
+        # 长 range：按 chunk_days 天一段拆分，逐段查询
+        chunks: list[tuple[str, str]] = []
+        cursor = start_dt
+        while cursor <= end_dt:
+            chunk_end_dt = min(cursor + timedelta(days=chunk_days - 1), end_dt)
+            chunks.append((
+                cursor.strftime("%Y-%m-%d"),
+                chunk_end_dt.strftime("%Y-%m-%d"),
+            ))
+            cursor = chunk_end_dt + timedelta(days=1)
+
+        logger.debug(
+            f"Baostock range {start_date}~{end_date} 跨度 {total_days} 天 "
+            f"> {chunk_days}，拆 {len(chunks)} 段查询"
+        )
+
+        frames: list[pd.DataFrame] = []
+        failed_chunks: list[tuple[str, str, str]] = []
+
+        for idx, (cs, ce) in enumerate(chunks, 1):
+            t0 = time.monotonic()
             try:
-                # 查询日线数据
-                # adjustflag: 1-后复权，2-前复权，3-不复权
-                rs = bs.query_history_k_data_plus(
-                    code=bs_code,
-                    fields="date,open,high,low,close,volume,amount,pctChg",
-                    start_date=start_date,
-                    end_date=end_date,
-                    frequency="d",  # 日线
-                    adjustflag="2"  # 前复权
+                df_chunk = self._query_one_chunk(bs_code, cs, ce)
+                elapsed = time.monotonic() - t0
+                rows = len(df_chunk) if df_chunk is not None else 0
+                logger.debug(
+                    f"Baostock chunk {idx}/{len(chunks)} "
+                    f"stock_code={stock_code} bs_code={bs_code} "
+                    f"chunk_start={cs} chunk_end={ce} rows={rows} elapsed={elapsed:.2f}s"
                 )
-                
-                if rs.error_code != '0':
-                    raise DataFetchError(f"Baostock 查询失败: {rs.error_msg}")
-                
-                # 转换为 DataFrame
-                data_list = []
-                while rs.next():
-                    data_list.append(rs.get_row_data())
-                
-                if not data_list:
-                    raise DataFetchError(f"Baostock 未查询到 {stock_code} 的数据")
-                
-                df = pd.DataFrame(data_list, columns=rs.fields)
-                
-                return df
-                
+                if rows > 0:
+                    frames.append(df_chunk)
             except Exception as e:
-                if isinstance(e, DataFetchError):
-                    raise
-                raise DataFetchError(f"Baostock 获取数据失败: {e}") from e
+                elapsed = time.monotonic() - t0
+                logger.warning(
+                    f"Baostock chunk {idx}/{len(chunks)} 失败 "
+                    f"stock_code={stock_code} bs_code={bs_code} "
+                    f"chunk_start={cs} chunk_end={ce} elapsed={elapsed:.2f}s err={e}"
+                )
+                failed_chunks.append((cs, ce, str(e)))
+
+        if not frames:
+            raise DataFetchError(
+                f"Baostock 所有 chunk 都失败: stock={stock_code} bs_code={bs_code} "
+                f"range={start_date}~{end_date} chunks={len(chunks)}"
+            )
+
+        df = pd.concat(frames, ignore_index=True)
+
+        # 按 date 去重并排序
+        if "date" in df.columns:
+            df = df.drop_duplicates(subset=["date"], keep="first")
+            df = df.sort_values("date").reset_index(drop=True)
+
+        if failed_chunks:
+            logger.warning(
+                f"Baostock 部分 chunk 失败: stock_code={stock_code} bs_code={bs_code} "
+                f"ok={len(frames)}/{len(chunks)} failed={len(failed_chunks)} "
+                f"返回部分数据 ({len(df)} 行) 缺失段={[f'{s}~{e}' for s, e, _ in failed_chunks]}"
+            )
+
+        return df
     
     def _normalize_data(self, df: pd.DataFrame, stock_code: str) -> pd.DataFrame:
         """
