@@ -4218,6 +4218,12 @@ class GeminiAnalyzer:
         """Extract the single allowed JSON object from an LLM response."""
 
         text = response_text or ""
+        # Reasoning models (e.g. MiniMax-M3) emit extended thinking before
+        # the final answer. The thinking is NOT part of the structured
+        # payload and may include ```json planning examples that would
+        # otherwise trip the multi-fence ambiguous_json guard. Strip
+        # well-formed <think>...</think> blocks first.
+        text = self._strip_think_blocks(text)
         stripped = text.strip()
         if not stripped:
             raise ValueError("empty_response")
@@ -4228,6 +4234,36 @@ class GeminiAnalyzer:
         )
         fenced_matches = list(fence_pattern.finditer(text))
         if len(fenced_matches) > 1:
+            # Multiple fenced blocks. Try each from the last backwards and
+            # prefer the one that parses as a full analysis JSON object
+            # (has at least 2 of the 3 required schema keys). This handles
+            # reasoning models that include one or more ```json planning
+            # examples in their thinking before the actual answer. Pure-
+            # JSON inputs that lack the schema keys (e.g. duplicate bare
+            # ``{"sentiment_score": N}`` objects) still raise
+            # ``ambiguous_json`` to preserve existing strict behavior.
+            schema_keys = ("dashboard", "stock_name", "sentiment_score")
+            best_body: Optional[str] = None
+            best_data: Optional[Dict[str, Any]] = None
+            best_count = 0
+            for match in reversed(fenced_matches):
+                fence_lang = (match.group("lang") or "").strip().lower()
+                if fence_lang not in {"", "json"}:
+                    continue
+                body = match.group("body").strip()
+                if not body.startswith("{"):
+                    continue
+                try:
+                    candidate = self._load_analysis_json_candidate(body)
+                except Exception:
+                    continue
+                if not isinstance(candidate, dict):
+                    continue
+                count = sum(1 for key in schema_keys if key in candidate)
+                if count >= 2 and count > best_count:
+                    best_body, best_data, best_count = body, candidate, count
+            if best_body is not None and best_data is not None:
+                return best_body, best_data
             raise ValueError("ambiguous_json")
         if len(fenced_matches) == 1:
             match = fenced_matches[0]
@@ -4250,6 +4286,45 @@ class GeminiAnalyzer:
                 raise ValueError("ambiguous_json") from exc
             raise
         return stripped, data
+
+    @staticmethod
+    def _strip_think_blocks(text: str) -> str:
+        """Remove <think>...</think> reasoning blocks from LLM output.
+
+        Some reasoning-capable models (e.g. MiniMax-M3) emit extended
+        chain-of-thought inside <think> blocks. The thinking text is NOT
+        part of the structured answer and may itself contain ```json
+        planning examples; stripping it up-front prevents those examples
+        from being miscounted as alternate JSON candidates by the fence
+        parser.
+
+        Handles two cases:
+          1. Well-formed blocks: ``<think>...</think>`` (non-greedy) is
+             removed in one pass.
+          2. Unclosed blocks at the start of the response: a few models
+             emit ``<think>`` without a matching ``</think>`` if the
+             stream is truncated. In that case the leading ``<think>``
+             plus any non-fence prose up to the first ```` ``` ```` is
+             discarded so the actual answer fence survives.
+        """
+        if not text:
+            return text
+        think_open = "<think>"
+        think_close = "</think>"
+        # 1. Strip well-formed think blocks.
+        pattern = think_open + ".*?" + think_close
+        text = re.sub(pattern, "", text, flags=re.DOTALL)
+        # 2. Handle unclosed think at the very start of the response.
+        leading = text.lstrip()
+        if leading.startswith(think_open):
+            fence_open = re.search(r"```", leading)
+            if fence_open:
+                text = leading[fence_open.start():]
+            else:
+                # No fence at all — drop the dangling think entirely so
+                # downstream empty_response check fires cleanly.
+                text = ""
+        return text
 
     def _load_analysis_json_candidate(self, json_str: str) -> Dict[str, Any]:
         """Parse one already-selected JSON candidate, repairing common LLM JSON drift."""
