@@ -1612,9 +1612,27 @@ class AkshareFetcher(BaseFetcher):
             logger.info(f"[API调用] ak.stock_cyq_em(symbol={stock_code}) 获取筹码分布...")
             import time as _time
             api_start = _time.time()
-            
-            df = ak.stock_cyq_em(symbol=stock_code)
-            
+
+            # ak.stock_cyq_em 走东财 push2his.eastmoney.com，已知会被 TLS 指纹
+            # 黑洞（socket recv 永远 hang、不抛异常），用 ThreadPoolExecutor
+            # 加硬 timeout 包装。注意：必须 shutdown(wait=False)，否则 with
+            # 块退出时会等 hung thread 结束，等于 hang 在 with 上。
+            from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
+            _chip_timeout = int(os.getenv("CHIP_FETCH_TIMEOUT", "10"))
+            _pool = ThreadPoolExecutor(max_workers=1)
+            _future = _pool.submit(ak.stock_cyq_em, symbol=stock_code)
+            try:
+                try:
+                    df = _future.result(timeout=_chip_timeout)
+                except _FutTimeout:
+                    raise TimeoutError(
+                        f"ak.stock_cyq_em({stock_code}) exceeded {_chip_timeout}s; "
+                        f"treating eastmoney TLS hang as failure"
+                    )
+            finally:
+                # wait=False 关键：不阻塞在 hung thread 上，让分析主流程继续
+                _pool.shutdown(wait=False)
+
             api_elapsed = _time.time() - api_start
             
             if df.empty:

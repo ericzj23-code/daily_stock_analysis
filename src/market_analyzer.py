@@ -11,6 +11,7 @@
 """
 
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -456,8 +457,26 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         try:
             logger.info("[大盘] %s action=get_main_indices status=start", self._log_context())
 
-            # 使用 DataFetcherManager 获取指数行情（按 region 切换）
-            data_list = self.data_manager.get_main_indices(region=self.region)
+            # self.data_manager.get_main_indices 走 efinance (push2his.eastmoney.com)，
+            # 已知会被 TLS 指纹黑洞（socket recv 永远 hang、不抛异常），
+            # 用 ThreadPoolExecutor 加硬 timeout 包装。shutdown(wait=False) 关键：
+            # 否则 with 块退出时默认 wait=True 会等 hung thread 结束等于 hang 在 with 上。
+            from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
+            _indices_timeout = int(os.getenv("MARKET_INDICES_FETCH_TIMEOUT", "10"))
+            _pool = ThreadPoolExecutor(max_workers=1)
+            try:
+                _future = _pool.submit(
+                    self.data_manager.get_main_indices, region=self.region
+                )
+                try:
+                    data_list = _future.result(timeout=_indices_timeout)
+                except _FutTimeout:
+                    raise TimeoutError(
+                        f"data_manager.get_main_indices exceeded {_indices_timeout}s; "
+                        f"treating efinance eastmoney hang as failure"
+                    )
+            finally:
+                _pool.shutdown(wait=False)
 
             if data_list:
                 for item in data_list:
